@@ -199,7 +199,7 @@ export class BrowserBridge {
           role: n.hasAttribute('data-user-message-bubble') ? 'user' : 'assistant',
           text: text(n),
           complete: n.closest('[data-talvt-turn-state]')?.getAttribute('data-talvt-turn-state') === 'complete',
-          message_id: n.closest('[data-chatgpt-search-message-ids]')?.getAttribute('data-chatgpt-search-message-ids')?.split(' ')[0] || null
+          message_id: ((n.closest('[data-chatgpt-search-message-ids]')?.getAttribute('data-chatgpt-search-message-ids')||'').split(' ').includes(anchorId)&&n.hasAttribute('data-user-message-bubble'))?anchorId:n.closest('[data-chatgpt-search-message-ids]')?.getAttribute('data-chatgpt-search-message-ids')?.split(' ')[0] || null
         }));
       }, {pattern:COLLAPSE_CONTROL.source,anchorId});
     }
@@ -315,17 +315,10 @@ export class BrowserBridge {
     if(record.request_submitted===false||(['locating_conversation','filling_composer'].includes(record.stage)&&!record.submit_attempted&&!record.submission_confirmed&&!record.user_message_id)){
       record.request_submitted=false;record.status='blocked';record.error='本轮在输入校验阶段停止，未执行发送；修正输入后用新请求提交，勿恢复到默认对话';await persist(record);return record;
     }
-    if(!record.conversation_url&&record.conversation_mode==='new')throw new BridgeError('新会话未保存实际对话地址，停止恢复；不回退到默认对话');
-    record.conversation_url ||= this.config.conversation_url;
-    if (!record.conversation_url) throw new BridgeError('未保存对话地址，无法安全恢复；请在浏览器确认提问是否提交');
+    if(!conversationUrl(record.conversation_url)||record.context_reset_pending)throw new BridgeError('未保存可靠的原对话地址，停止恢复，不回退到默认对话');
     if(refreshPage&&!record.user_message_id)throw new BridgeError('刷新恢复需要已确认的用户消息ID；提交不确定时不能自动刷新或重发');
     const page = await this.page(record);
-    // A reopened deleted/inaccessible chat has no old message to anchor.
-    // Resolve that transition before checking whether the user bubble survived.
-    if(await this.conversationUnavailable(page,record)){
-      await this.resetConversation(record,persist);
-      return this.ask(record,persist,timeoutMs);
-    }
+    if(await this.conversationUnavailable(page,record))return this.holdConversation(record,persist);
     if(!record.user_message_id){
       const messages=await this.messages(page);
       const index=findUserMessageIndex(messages,record.submission_text||record.question,record.before_count);
@@ -344,19 +337,33 @@ export class BrowserBridge {
       if((record.refresh_count||0)>=2)throw new BridgeError('已达到原请求的两次刷新上限，请人工检查网页');
       const issue=record.network?.rate_limit_until>Date.now()?'rate_limited':await this.pageIssue(page);
       if(issue==='browser_verification'||issue==='rate_limited')throw new BridgeError('网页验证或限流需要人工处理，不通过刷新循环重试');
-      const draft=await page.locator('[contenteditable="true"]:visible').evaluateAll(nodes=>nodes.some(n=>(n.innerText ?? n.textContent ?? '').trim()));
+      const draft=await page.locator('[contenteditable="true"]:visible,textarea:visible').evaluateAll(nodes=>nodes.some(n=>(n.value||n.innerText||n.textContent||'').trim()));
       if(draft)throw new BridgeError('页面输入框有未提交内容，停止刷新以免丢失草稿');
-      if(await page.locator('button[data-testid="stop-button"]:visible').count())throw new BridgeError('页面仍在生成，不刷新活动请求');
-      const messages=await this.messages(page);
+      if(await page.locator('button[data-testid="stop-button"]:visible,main [data-testid*="thinking"]:visible').count())throw new BridgeError('页面仍在生成，不刷新活动请求');
+      if(await page.locator('main [data-testid*="attachment"]:visible,main [data-testid*="file-chip"]:visible,[role="dialog"]:visible,[role="alertdialog"]:visible').count())throw new BridgeError('页面有待处理的附件或对话框，停止刷新');
+      if(conversationUrl(page.url().split('?')[0])!==conversationUrl(record.conversation_url))throw new BridgeError('刷新前对话发生变化');
+      const messages=await this.messages(page,record.user_message_id);
       const anchor=messages.findIndex(m=>m.role==='user'&&m.message_id===record.user_message_id);
       if(anchor>=0&&messages.slice(anchor+1).some(m=>m.role==='user'))throw new BridgeError('原问题后已有新消息，停止刷新以免影响后续对话');
+      if(anchor<0||!record.question||normalizedComposerText(messages[anchor].text)!==normalizedComposerText(record.submission_text||record.question))
+        throw new BridgeError('刷新前未核实原消息 ID 和正文，已停止');
       record.refresh_count=(record.refresh_count||0)+1;
       record.stage='refreshing_page';record.refresh={allowed:false,category:'refresh_in_progress',attempts:record.refresh_count,max_attempts:2};
       record.refresh_attempted_at=new Date().toISOString();
       await persist(record);
       await page.reload({waitUntil:'domcontentloaded',timeout:15000});
-      if(conversationUrl(page.url().split('?')[0])!==conversationUrl(record.conversation_url))throw new BridgeError('刷新后离开原对话，请检查登录状态，不新建替代对话');
+      if(conversationUrl(page.url().split('?')[0])!==conversationUrl(record.conversation_url))return this.holdConversation(record,persist);
+      const until=Date.now()+Math.min(10000,timeoutMs);
+      for(;;){
+        if(await this.conversationUnavailable(page,record))return this.holdConversation(record,persist);
+        const list=await this.messages(page,record.user_message_id);
+        const last=list.filter(m=>m.role==='user').at(-1);
+        if(last?.message_id===record.user_message_id&&normalizedComposerText(last.text)===normalizedComposerText(record.submission_text||record.question))break;
+        if(Date.now()>=until)return this.holdConversation(record,persist);
+        await new Promise(resolve=>setTimeout(resolve,200));
+      }
     }
+    record.status='waiting';record.user_action={required:false};
     return this.wait(page, record, persist, timeoutMs);
   }
   async conversationUnavailable(page,record){
@@ -383,7 +390,16 @@ export class BrowserBridge {
     }
     return false;
   }
+  async holdConversation(record,persist){
+    record.status='awaiting_user_input';record.stage='conversation_unavailable';
+    record.user_action={required:true,kind:'conversation_unavailable',source:'page_ui'};
+    record.incomplete=true;record.generation_complete=false;
+    record.error='原对话暂时不可用，已保留原消息和已读取内容。请人工核对后按原编号恢复，不重发。';
+    await persist(record);return record;
+  }
   async resetConversation(record,persist){
+    if(record.submit_attempted||record.submission_confirmed||record.user_message_id||record.before_count!==undefined)
+      throw new BridgeError('已进入提交阶段，不能重建原对话或重发');
     if(record.context_reset)throw new BridgeError('此请求已重建一次对话，停止重复新建');
     if(!record.conversation_url)throw new BridgeError('缺少原对话身份，不能确认失效对话');
     record.context_reset={reason:'conversation_unavailable',from_url:record.conversation_url,to_url:null,previous_user_message_id:record.user_message_id||null,current_question_replayed:!!record.submission_confirmed,history_transferred:false,at:new Date().toISOString()};
@@ -425,7 +441,7 @@ export class BrowserBridge {
     let previous = '', stable = 0,lastSaved='',lastSaveAt=0;
     while (Date.now() < deadline) {
       if(page.isClosed?.())page=await this.page(record);
-      if(await this.conversationUnavailable(page,record)){await this.resetConversation(record,persist);return this.ask(record,persist,Math.max(1000,deadline-Date.now()));}
+      if(await this.conversationUnavailable(page,record))return this.holdConversation(record,persist);
       await this.pin(page, record, persist);
       if (record.conversation_url && conversationUrl(page.url().split('?')[0]) !== conversationUrl(record.conversation_url)) throw new BridgeError('当前页面离开固定对话，停止读取');
       const issue=record.network?.rate_limit_until>Date.now()?'rate_limited':await this.pageIssue(page);
@@ -449,6 +465,7 @@ export class BrowserBridge {
       if (record.user_message_id && anchoredIndex < 0) throw new BridgeError('当前页面未加载本次用户消息，无法可靠恢复');
       const appended = messages.slice(anchoredIndex >= 0 ? anchoredIndex : record.before_count);
       const userIndex = findUserMessageIndex(appended, record.submission_text||record.question);
+      if(record.user_message_id&&userIndex!==0)throw new BridgeError('原消息 ID 与正文不匹配，停止读取');
       if (userIndex >= 0) {
         record.user_message_id ||= appended[userIndex].message_id;
         const failureUI = await page.locator('main:visible').last().evaluateAll((nodes,id)=>{
@@ -477,9 +494,9 @@ export class BrowserBridge {
         if (nextUser >= 0) throw new BridgeError('本次问题后出现其他用户消息，停止读取以避免混淆');
         const assistantMessages = afterQuestion.filter(m => m.role === 'assistant');
         const answer = assistantMessages.map(m => m.text).join('\n\n');
-        record.answer = answer;
+        // Keep the longest partial snapshot until the same turn explicitly completes.
+        if(answer.length>=(record.answer?.length||0)){record.answer=answer;record.messages=assistantMessages}
         record.stage=answer?'reading_answer':'waiting_answer';
-        record.messages = assistantMessages;
         record.generation_status = answer ? 'generating' : 'thinking_or_waiting';
         const generating = await page.locator('button[data-testid="stop-button"]').isVisible();
         const completedTurn = assistantMessages.length > 0 && assistantMessages.every(m => m.complete);
@@ -488,6 +505,7 @@ export class BrowserBridge {
         stable = answer && answer === previous ? stable + 1 : 0;
         previous = answer;
         if (isTurnComplete({ answer, generating, turnComplete: completedTurn, hasLegacyControls, stable, conversationUrl: record.conversation_url })) {
+          record.answer=answer;record.messages=assistantMessages;
           record.user_action = classifyReply(answer);
           record.status = record.user_action.required ? 'awaiting_user_input' : 'completed'; record.incomplete = false;
           record.generation_complete = true; record.generation_status = 'completed';

@@ -42,10 +42,10 @@ export async function createJobService({directory=root,runner,maxConcurrency=1,m
     const emit=event=>{job.events.push(event);if(event.type==='session.started'){job.session_id=event.session_id;job.conversation_url=toRef(event.session_id);sessionLocks.set(event.session_id,job.request_id);}if(event.type==='answer.available')job.answer=event.text;if(event.type==='progress')job.stage=event.stage;notify(job,event);persist();};
     try {
       const result=await runner({requestId:job.request_id,question:job.question,sessionId:job.requested_session_id,projectUrl:job.project_url,workspace,onEvent:emit,operation:job.operation||'ask'});
-      if(result.session_id){job.session_id=result.session_id;job.conversation_url=toRef(result.session_id);}job.answer=result.answer||'';job.usage=result.usage;
+      if(result.session_id){job.session_id=result.session_id;job.conversation_url=toRef(result.session_id);}if(result.generation_complete||!job.answer||result.answer?.length>=job.answer.length)job.answer=result.answer||'';job.usage=result.usage;
       job.generation_complete=result.generation_complete===true;job.status=result.status||(job.generation_complete?'completed':'interrupted');job.generation_status=result.generation_status||(job.generation_complete?'completed':'unknown');
       if(job.status==='completed'&&!job.generation_complete){job.status='interrupted';job.error='INCOMPLETE_WEB_RESULT';}
-      for(const key of ['user_action','retry','refresh','files','error','stage','submission_confirmed','network','context_reset','request_submitted','guidance','blocking_request_id','pending','recovery','composer_diagnostics','input_transform'])if(result[key]!==undefined)job[key]=result[key];
+      for(const key of ['user_message_id','refresh_count','user_action','retry','refresh','files','error','stage','submission_confirmed','network','context_reset','request_submitted','guidance','blocking_request_id','pending','recovery','composer_diagnostics','input_transform'])if(result[key]!==undefined)job[key]=result[key];
       if(job.generation_complete){delete job.retry;delete job.refresh;delete job.error;}
     }catch(e){job.status=/TIMEOUT|INCOMPLETE|UNCERTAIN/.test(e.message)?'interrupted':'failed';job.error=/^[A-Z_]+$/.test(e.message)?e.message:'EXECUTION_FAILED';job.generation_status='blocked';if(e.result?.error)job.backend_error=e.result.error;}
     finally{
@@ -90,6 +90,7 @@ export async function createJobService({directory=root,runner,maxConcurrency=1,m
         if(job.generation_complete)return send(200,job);
         if(queue.size>=maxQueue)return send(429,{error:'queue_full',request_submitted:false});
         if(recovery[2]==='retry'&&!job.retry?.allowed)return send(409,{error:'retry_not_allowed',request_submitted:false});
+        job.requested_session_id=job.session_id||job.conversation_url||job.requested_session_id;
         job.operation=recovery[2];job.status='queued';job.generation_status='queued';delete job.error;
         await save(job);queue.set(job.request_id,job);schedule();return send(202,job);
       }

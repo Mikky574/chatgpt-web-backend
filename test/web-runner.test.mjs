@@ -31,6 +31,9 @@ test('web runner allows only a documented unavailable-conversation reset',async(
  const old='https://chatgpt.com/c/old',next='https://chatgpt.com/c/new';
  const runner=createWebRunner({fetchImpl:async()=>({json:async()=>({request_id:'reset',conversation_url:next,status:'completed',generation_complete:true,context_reset:{reason:'conversation_unavailable',from_url:old,to_url:next,history_transferred:false}})})});
  const result=await runner({requestId:'reset',question:'approved',sessionId:old,onEvent:()=>{}});assert.equal(result.session_id,next);
+ for(const operation of ['recover','refresh','retry']){
+   await assert.rejects(runner({operation,requestId:'reset',sessionId:old,onEvent:()=>{}}),/CONVERSATION_CHANGED/);
+ }
 });
 
 test('network observer correlates only this turn and never saves bodies or credentials',async()=>{

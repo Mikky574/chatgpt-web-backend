@@ -45,6 +45,7 @@ Invoke-RestMethod 'http://127.0.0.1:8787/ask' -Method Post -ContentType 'applica
 - `POST /recover`：request_id、可选 timeout_ms；只恢复读取，不重新发送。
 - `GET /records/{request_id}`：读取记录。
 - `POST /files`：传 request_id，刷新当前轮的可下载文件列表。
+- 超时后使用同一 request_id 恢复读取。恢复和等待期间原会话不可用时，保留原地址、原用户消息 ID 和已读内容，返回 awaiting_user_input。明确请求刷新时，先检查消息 ID、正文、草稿和生成状态，重新加载后等原消息出现再读。未完成的回答只用于观察进度。不能用新的 /ask 替代恢复。
 - `POST /download`：传 request_id 和 file_id，保存选定文件并返回本地路径。
 
 对话模式：`conversation_mode: "continue"`（默认）继续默认对话；`"new"` 新开独立对话。新建不会替换默认对话。继续新建或指定对话时，传 `conversation_url` 与 `continue`。每轮使用新的 request_id；同次重试保持原 ID。

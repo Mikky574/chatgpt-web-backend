@@ -14,6 +14,21 @@ async function fixture(t,runner,directory){
  const wait=async id=>{for(let i=0;i<100;i++){const job=await get(id);if(!['running','queued'].includes(job.status))return job;await new Promise(r=>setTimeout(r,10));}throw new Error('test job timeout');};
  return {base,post,get,wait,directory};
 }
+test('a timeout keeps the message ID, conversation binding and partial output across recovery',async t=>{
+ const session='https://chatgpt.com/c/original',partial='partial'.repeat(5000);
+ const f=await fixture(t,async input=>{
+   if(input.operation==='ask')return {session_id:session,user_message_id:'user-one',status:'timeout',answer:partial,generation_complete:false};
+   assert.equal(input.sessionId,session);
+   return {status:'awaiting_user_input',generation_complete:false,answer:''};
+ });
+ await f.post({request_id:'preserve',question:'first'});
+ const a=await f.wait('preserve');
+ assert.equal(a.user_message_id,'user-one');assert.equal(a.status,'timeout');
+ await fetch(f.base+'/jobs/preserve/recover',{method:'POST'});
+ const b=await f.wait('preserve');
+ assert.equal(b.status,'awaiting_user_input');assert.equal(b.conversation_url,session);
+ assert.equal(b.user_message_id,'user-one');assert.equal(b.answer.length,partial.length);
+});
 test('web jobs are idempotent, persist their browser conversation and continue',async t=>{
  let calls=0;const seen=[];const session='https://chatgpt.com/c/11111111-1111-1111-1111-111111111111';
  const f=await fixture(t,async input=>{calls++;seen.push(input.sessionId);input.onEvent({type:'session.started',session_id:session});input.onEvent({type:'answer.available',text:'answer'});return {session_id:session,answer:'answer'};});

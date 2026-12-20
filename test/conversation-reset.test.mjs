@@ -28,13 +28,12 @@ test('authenticated home redirect counts as an inaccessible conversation, login 
  b.authChecks.delete(page);assert.equal(await b.conversationUnavailable(page,record),false);
 });
 
-test('inaccessible submitted conversation rebuilds once and only replays current approved question',async()=>{
- const old='https://chatgpt.com/c/old',next='https://chatgpt.com/c/new';let calls=0,saved=0;
- const b=new BrowserBridge({conversation_url:old},async()=>{});b.page=async()=>({});b.conversationUnavailable=async()=>true;
- b.ask=async(r,persist)=>{calls++;assert.equal(r.conversation_url,null);assert.equal(r.user_message_id,undefined);assert.equal(r.context_reset_pending,true);assert.equal(r.question,'approved current question');await b.pin({url:()=>next},r,persist);return r;};
- const record={request_id:'same',conversation_url:old,user_message_id:'u',submission_confirmed:true,question:'approved current question',answer:'old partial answer'};
- await b.recover(record,async()=>{saved++},1000);assert.equal(calls,1);assert.equal(record.conversation_url,next);assert.equal(record.context_reset.from_url,old);assert.equal(record.context_reset.to_url,next);assert.equal(record.context_reset.history_transferred,false);assert.equal(record.context_reset.current_question_replayed,true);assert.equal(b.config.conversation_url,next);assert.ok(saved>=2);
- await assert.rejects(b.resetConversation(record,async()=>{}),/一次/);
+test('a submitted conversation can never be reset or replayed',async()=>{
+ const old='https://chatgpt.com/c/old';
+ const b=new BrowserBridge({conversation_url:old},async()=>{});
+ const record={request_id:'same',conversation_url:old,user_message_id:'u',submission_confirmed:true};
+ await assert.rejects(b.resetConversation(record,async()=>{}),/重发/);
+ assert.equal(record.user_message_id,'u');assert.equal(record.conversation_url,old);
 });
 
 test('task accepts explicit unavailable-conversation transition and persists its new binding',async t=>{
@@ -45,16 +44,16 @@ test('task accepts explicit unavailable-conversation transition and persists its
  assert.equal(result.conversation_url,next);assert.equal(result.conversation_resets.length,1);assert.equal(result.pending_request_id,null);
 });
 
-test('closed unconfirmed chat reopens original URL then authenticated home redirect rebuilds once',async()=>{
- const old='https://chatgpt.com/c/removed',next='https://chatgpt.com/c/replacement';let current='',opened=0,replayed=0;
+test('closed unconfirmed chat reopens original URL then authenticated home redirect pauses without replay',async()=>{
+ const old='https://chatgpt.com/c/removed';let current='',opened=0,replayed=0;
  const page={url:()=>current,isClosed:()=>false,goto:async url=>{assert.equal(url,old);opened++;current='https://chatgpt.com/';},locator:()=>({first(){return this},waitFor:async()=>{},evaluateAll:async()=>''}),evaluate:async()=>true};
  const b=new BrowserBridge({},async()=>{});b.requestPages=new Map([['r',{isClosed:()=>true}]]);
  b.connect=async()=>({contexts:()=>[{pages:()=>[],newPage:async()=>page}]});
  b.messages=async()=>assert.fail('redirect must be handled before looking for old user message');
- b.ask=async(r,persist)=>{replayed++;assert.equal(r.question,'current approved question');assert.equal(r.conversation_url,null);assert.equal(r.context_reset.history_transferred,false);current=next;await b.pin(page,r,persist);return r;};
+ b.ask=async()=>{replayed++};
  const record={request_id:'r',conversation_url:old,question:'current approved question',before_count:0,submit_attempted:true,submission_confirmed:false};
  await b.recover(record,async()=>{},120000);
- assert.equal(opened,1);assert.equal(replayed,1);assert.equal(record.conversation_url,next);assert.equal(record.context_reset.from_url,old);
+ assert.equal(opened,1);assert.equal(replayed,0);assert.equal(record.conversation_url,old);assert.equal(record.status,'awaiting_user_input');
 });
 
 test('home redirect with visible rate limit or active HTTP cooldown does not reset a conversation',async()=>{

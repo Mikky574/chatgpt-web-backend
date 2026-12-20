@@ -18,9 +18,11 @@ test('CDP file card download saves actual bytes', { skip: !process.env.CDP_TEST 
     res.end(`<main><div data-talvt-turn-state="complete"><div data-chatgpt-search-message-ids="test-user"><div data-user-message-bubble>file</div></div><div data-markdown-text-style="assistant-message">ready</div><span class="group/resource-row"><span title="bridge-test.txt">bridge-test.txt</span><button aria-label="下载文件" onclick="location.href='/file'">download</button></span></div></main>`);
   });
   await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
-  const browser = await chromium.connectOverCDP('http://127.0.0.1:9222');
+  const isolated=await chromium.launchPersistentContext(path.join(directory,'profile'),{channel:'chrome',headless:true,args:['--remote-debugging-port=0']});
+  const port=Number((await readFile(path.join(directory,'profile','DevToolsActivePort'),'utf8')).split('\n')[0]);
+  const browser = await chromium.connectOverCDP('http://127.0.0.1:'+port);
   const page = await browser.contexts()[0].newPage();
-  t.after(async () => { await page.close(); await browser.close(); await new Promise(resolve => fixture.close(resolve)); await rm(directory, { recursive: true }); });
+  t.after(async () => { await page.close(); await browser.close(); await isolated.close(); await new Promise(resolve => fixture.close(resolve)); await rm(directory, { recursive: true,force:true,maxRetries:4 }); });
   await page.goto(`http://127.0.0.1:${fixture.address().port}`);
   const bridge = new BrowserBridge({}, async () => {});
   bridge.page = async () => page;
